@@ -16,7 +16,6 @@ const resultImage = document.querySelector("#result-image");
 const downloadLink = document.querySelector("#download-link");
 
 const geminiEnabled = document.querySelector("#gemini-enabled");
-const geminiSettings = document.querySelector("#gemini-settings");
 const geminiKey = document.querySelector("#gemini-key");
 const geminiKeyToggle = document.querySelector("#gemini-key-toggle");
 const geminiRemember = document.querySelector("#gemini-remember");
@@ -39,8 +38,8 @@ if (savedKey) {
   geminiKey.value = savedKey;
   geminiRemember.checked = true;
 }
-geminiEnabled.checked = localStorage.getItem(ENABLED_STORAGE) === "1";
-geminiSettings.hidden = !geminiEnabled.checked;
+const savedEnabled = localStorage.getItem(ENABLED_STORAGE);
+geminiEnabled.checked = savedEnabled === null ? Boolean(savedKey) : savedEnabled === "1";
 
 fetch("/api/config")
   .then((response) => (response.ok ? response.json() : null))
@@ -49,11 +48,11 @@ fetch("/api/config")
     geminiModel.textContent = config.gemini_model;
     serverHasKey = config.gemini_server_key;
     geminiServerKey.hidden = !serverHasKey;
+    if (serverHasKey && localStorage.getItem(ENABLED_STORAGE) === null) geminiEnabled.checked = true;
   })
   .catch(() => {});
 
 geminiEnabled.addEventListener("change", () => {
-  geminiSettings.hidden = !geminiEnabled.checked;
   localStorage.setItem(ENABLED_STORAGE, geminiEnabled.checked ? "1" : "0");
 });
 
@@ -69,7 +68,14 @@ function saveKeyPreference() {
   else localStorage.removeItem(KEY_STORAGE);
 }
 geminiRemember.addEventListener("change", saveKeyPreference);
-geminiKey.addEventListener("input", saveKeyPreference);
+geminiKey.addEventListener("input", () => {
+  // Typing a key turns Gemini verification on.
+  if (geminiKey.value.trim() && !geminiEnabled.checked) {
+    geminiEnabled.checked = true;
+    localStorage.setItem(ENABLED_STORAGE, "1");
+  }
+  saveKeyPreference();
+});
 
 // ---------- Photo selection ----------
 

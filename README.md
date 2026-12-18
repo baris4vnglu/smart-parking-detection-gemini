@@ -76,8 +76,9 @@ result is still shown with the reason.
 
 Get a key from Google AI Studio, then either:
 
-- turn on **Verify with Gemini** on the page and paste the key into the
-  **Gemini API key** field. Tick **Remember the key on this browser** to keep it
+- paste the key into the **Gemini API key** field on the page (under the
+  photo picker). Pasting a key turns on **Verify with Gemini**; untick it to
+  run YOLO only. Tick **Remember the key on this browser** to keep it
   in the browser's local storage; untick it to delete it; or
 - set it on the computer before starting the app, so the field can stay empty:
 
