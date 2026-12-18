@@ -54,17 +54,20 @@ YOLO is the main detector. Gemini (`gemini-3.5-flash-lite` by default) can be
 turned on as a second step that checks YOLO's result:
 
 1. YOLO scans the photo and finds parking spaces.
-2. The original photo and a copy with YOLO's numbered outlines are sent to
-   Gemini together with the list of detections.
-3. Gemini returns only what it thinks is wrong:
-   - a detection with the wrong free/occupied label,
-   - a detection that is not a parking space,
-   - parking spaces YOLO missed, as boxes.
-4. The app merges this answer into YOLO's result:
+2. The photo is sent to Gemini, which marks every parked vehicle and every
+   empty parking bay as boxes. Gemini does not see YOLO's result.
+3. The app (not Gemini) merges the two:
+   - a YOLO "free" space becomes "occupied" only if the centre of a vehicle
+     Gemini found is inside it;
+   - a YOLO "occupied" space becomes "free" only if Gemini found an empty bay
+     there and no vehicle touches it;
+   - vehicles and empty bays that match no YOLO space are added as boxes;
    - YOLO detections with confidence of 0.85 or more are never changed
-     (`GEMINI_TRUST_YOLO_ABOVE`).
-   - Added boxes that overlap an existing detection, or that are too large to
-     be a single space, are ignored.
+     (`GEMINI_TRUST_YOLO_ABOVE`);
+   - boxes too large to be a single vehicle or bay are ignored.
+
+   A label therefore only changes when Gemini points at something visible in
+   the photo.
 5. The result image marks Gemini's changes: **yellow outline** = label fixed by
    Gemini, **blue outline** = missed space added by Gemini. The page also shows
    YOLO's own counts next to the final counts.
@@ -158,7 +161,7 @@ excluded by `.gitignore`.
 - `app.py`: Flask entry point, model loading, upload validation, inference,
   mask drawing, counters, error responses, and local server configuration.
 - `gemini_verifier.py`: optional Gemini step: builds the request, calls the
-  Gemini API, and merges Gemini's corrections and missed spaces into the YOLO
+  Gemini API, and merges Gemini's vehicle and empty-bay boxes into the YOLO
   result.
 - `tests/test_app.py`: automated tests (Gemini is replaced by a fake answer,
   so no key is needed).
@@ -322,7 +325,7 @@ Successful response:
   "occupied": 5,
   "total": 11,
   "yolo": { "free": 5, "occupied": 5, "total": 10 },
-  "gemini": { "used": true, "model": "gemini-3.5-flash-lite", "corrected": 1, "removed": 0, "added": 1 },
+  "gemini": { "used": true, "model": "gemini-3.5-flash-lite", "corrected": 1, "added": 1, "vehicles_seen": 6, "empty_bays_seen": 5 },
   "image": "data:image/png;base64,..."
 }
 ```

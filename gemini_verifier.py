@@ -1,14 +1,23 @@
 """Gemini verification step for the YOLO parking-space detector.
 
-The YOLO model finds and classifies parking spaces first. Gemini then reviews
-that result on the same photo and may:
+The YOLO model finds and classifies parking spaces first. Gemini then looks
+at the same photo on its own and marks, as boxes:
 
-- fix a wrong free/occupied label,
-- drop a detection that is not a parking space,
-- add parking spaces that YOLO missed.
+- every parked vehicle,
+- every empty parking bay.
 
-Gemini never replaces the YOLO pass. If the Gemini request fails, the caller
-keeps the YOLO result and shows the error.
+The code (not Gemini) merges the two results:
+
+- A YOLO "free" space becomes "occupied" only if the centre of a vehicle
+  Gemini found lies inside it.
+- A YOLO "occupied" space becomes "free" only if Gemini found an empty bay
+  there and no vehicle.
+- Vehicles and empty bays that match no YOLO space are added.
+- YOLO spaces with high confidence are never changed.
+
+So a label only changes when Gemini points at something visible in the photo.
+If the Gemini request fails, the caller keeps the YOLO result and shows the
+error.
 """
 
 from __future__ import annotations
@@ -20,20 +29,23 @@ import os
 from dataclasses import dataclass, field
 
 import requests
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-REQUEST_TIMEOUT_SECONDS = 90
+REQUEST_TIMEOUT_SECONDS = 120
 MAX_SIDE_FOR_GEMINI = 1600
 
-# YOLO detections at or above this confidence are not overridden by Gemini.
-# Gemini still reviews the photo and can add missed spaces around them.
+# YOLO detections at or above this confidence are not changed by Gemini.
 TRUST_YOLO_ABOVE = float(os.environ.get("GEMINI_TRUST_YOLO_ABOVE", "0.85"))
 
+# A Gemini box "belongs" to a YOLO space when this share of the smaller box
+# overlaps the other.
+MATCH_OVERLAP = 0.3
+# A single vehicle or bay never covers more than this share of the photo.
+MAX_BOX_SHARE = 0.25
+
 FREE, OCCUPIED = 0, 1
-STATUS_TO_CLASS = {"free": FREE, "occupied": OCCUPIED}
-CLASS_TO_STATUS = {FREE: "free", OCCUPIED: "occupied"}
 
 
 class GeminiError(Exception):
@@ -58,70 +70,43 @@ class Spot:
 class VerificationResult:
     spots: list[Spot]
     corrected: int = 0
-    removed: int = 0
     added: int = 0
-    ignored: int = 0
+    vehicles_seen: int = 0
+    empty_bays_seen: int = 0
 
+
+BOX_LIST = {
+    "type": "ARRAY",
+    "items": {
+        "type": "OBJECT",
+        "properties": {"box_2d": {"type": "ARRAY", "items": {"type": "INTEGER"}}},
+        "required": ["box_2d"],
+    },
+}
 
 RESPONSE_SCHEMA = {
     "type": "OBJECT",
-    "properties": {
-        "corrections": {
-            "type": "ARRAY",
-            "items": {
-                "type": "OBJECT",
-                "properties": {
-                    "id": {"type": "INTEGER"},
-                    "status": {"type": "STRING", "enum": ["free", "occupied", "not_a_space"]},
-                },
-                "required": ["id", "status"],
-            },
-        },
-        "missed": {
-            "type": "ARRAY",
-            "items": {
-                "type": "OBJECT",
-                "properties": {
-                    "box_2d": {"type": "ARRAY", "items": {"type": "INTEGER"}},
-                    "status": {"type": "STRING", "enum": ["free", "occupied"]},
-                },
-                "required": ["box_2d", "status"],
-            },
-        },
-    },
-    "required": ["corrections", "missed"],
+    "properties": {"vehicles": BOX_LIST, "empty_bays": BOX_LIST},
+    "required": ["vehicles", "empty_bays"],
 }
 
-PROMPT = """You are checking the output of a parking-space detector.
+PROMPT = """This is a photo of a parking lot.
 
-Image 1 is the original parking-lot photo.
-Image 2 is the same photo with the detector's result drawn on it. Every
-detected parking space is outlined and labelled with its ID number:
-green outline = detector says FREE, red outline = detector says OCCUPIED.
+Find, as bounding boxes:
 
-The detections are also listed below as
-"id: status [ymin, xmin, ymax, xmax]" with coordinates normalized to 0-1000.
+1. "vehicles": EVERY parked vehicle (car, van, truck, motorcycle) in the
+   photo, including small ones far away and ones partly hidden or cut off at
+   the edge. Do not include vehicles that are clearly driving on a road or
+   driving lane.
 
-{detections}
+2. "empty_bays": every EMPTY parking bay: a marked parking space with no
+   vehicle in it, or a clearly empty slot inside a row of parked vehicles.
+   Do not include driving lanes, sidewalks, grass or other ground that is not
+   a parking space.
 
-Do two things:
-
-1. "corrections": list ONLY the detections whose label is wrong. For each,
-   give its id and the correct status:
-   - "occupied": a vehicle is parked in the space,
-   - "free": the space is visible and empty,
-   - "not_a_space": it is not a parking space (driving lane, sidewalk, grass,
-     building, or a duplicate of another detection).
-   Leave out every detection that is already correct.
-
-2. "missed": list parking spaces that are clearly visible in the photo but
-   have NO outline. For each give "box_2d" as [ymin, xmin, ymax, xmax]
-   normalized to 0-1000 on image 1, and its status ("free" or "occupied").
-   Include parked vehicles in a parking area and empty bays that are clearly
-   marked or clearly part of a parking row. Do NOT include vehicles driving on
-   a road, and do not repeat spaces that already have an outline.
-
-Be conservative: only report what you are confident about. Return JSON only.
+Give each box as "box_2d": [ymin, xmin, ymax, xmax] normalized to 0-1000.
+One box per vehicle or bay; do not merge neighbours into one box.
+Return JSON only.
 """
 
 
@@ -131,45 +116,18 @@ def verify_with_gemini(
     api_key: str,
     model: str | None = None,
 ) -> VerificationResult:
-    """Send the photo and the YOLO spots to Gemini and merge its answer."""
+    """Ask Gemini for vehicles and empty bays, then merge with the YOLO spots."""
     if not api_key:
         raise GeminiError("Enter a Gemini API key to use Gemini verification.")
 
     model = model or os.environ.get("GEMINI_MODEL", DEFAULT_MODEL)
-    answer = call_gemini(build_request(photo, spots), api_key, model)
+    answer = call_gemini(build_request(photo), api_key, model)
     return merge_answer(spots, answer, photo.size)
 
 
-def build_request(photo: Image.Image, spots: list[Spot]) -> dict:
-    original = photo.convert("RGB")
-    annotated = annotate_for_gemini(original, spots)
-    width, height = original.size
-
-    lines = []
-    for index, spot in enumerate(spots, start=1):
-        x1, y1, x2, y2 = spot.box
-        box = [
-            round(y1 / height * 1000),
-            round(x1 / width * 1000),
-            round(y2 / height * 1000),
-            round(x2 / width * 1000),
-        ]
-        lines.append(f"{index}: {CLASS_TO_STATUS.get(spot.cls, 'unknown')} {box}")
-    detections = "\n".join(lines) if lines else "(the detector found nothing)"
-
+def build_request(photo: Image.Image) -> dict:
     return {
-        "contents": [
-            {
-                "role": "user",
-                "parts": [
-                    {"text": "Image 1 (original photo):"},
-                    image_part(original),
-                    {"text": "Image 2 (detector result with ID numbers):"},
-                    image_part(annotated),
-                    {"text": PROMPT.format(detections=detections)},
-                ],
-            }
-        ],
+        "contents": [{"role": "user", "parts": [image_part(photo), {"text": PROMPT}]}],
         "generationConfig": {
             "responseMimeType": "application/json",
             "responseSchema": RESPONSE_SCHEMA,
@@ -178,7 +136,7 @@ def build_request(photo: Image.Image, spots: list[Spot]) -> dict:
 
 
 def image_part(image: Image.Image) -> dict:
-    image = image.copy()
+    image = image.convert("RGB")
     image.thumbnail((MAX_SIDE_FOR_GEMINI, MAX_SIDE_FOR_GEMINI))
     buffer = io.BytesIO()
     image.save(buffer, format="JPEG", quality=90)
@@ -188,26 +146,6 @@ def image_part(image: Image.Image) -> dict:
             "data": base64.b64encode(buffer.getvalue()).decode("ascii"),
         }
     }
-
-
-def annotate_for_gemini(photo: Image.Image, spots: list[Spot]) -> Image.Image:
-    image = photo.convert("RGB").copy()
-    draw = ImageDraw.Draw(image)
-    colors = {FREE: (0, 200, 80), OCCUPIED: (230, 40, 40)}
-    font_size = max(12, min(image.size) // 45)
-    try:
-        font = ImageFont.load_default(size=font_size)
-    except TypeError:  # Pillow without scalable default font
-        font = ImageFont.load_default()
-
-    for index, spot in enumerate(spots, start=1):
-        color = colors.get(spot.cls, (255, 255, 0))
-        draw.polygon(spot.polygon, outline=color, width=2)
-        x1, y1, x2, y2 = spot.box
-        center = ((x1 + x2) / 2, (y1 + y2) / 2)
-        draw.text(center, str(index), fill="white", font=font, anchor="mm",
-                  stroke_width=2, stroke_fill="black")
-    return image
 
 
 def call_gemini(payload: dict, api_key: str, model: str) -> dict:
@@ -259,73 +197,95 @@ def error_message(response: requests.Response) -> str:
 
 def merge_answer(spots: list[Spot], answer: dict, size: tuple[int, int]) -> VerificationResult:
     width, height = size
+    vehicles = parse_boxes(answer.get("vehicles"), width, height)
+    bays = parse_boxes(answer.get("empty_bays"), width, height)
+    # An "empty" bay that a vehicle sits in is not empty.
+    bays = [bay for bay in bays if not any(contains_center(bay, v) for v in vehicles)]
+
     merged = [Spot(s.cls, list(s.polygon), s.conf, s.source) for s in spots]
-    removed_ids: set[int] = set()
-    result = VerificationResult(spots=[])
+    result = VerificationResult(spots=merged, vehicles_seen=len(vehicles), empty_bays_seen=len(bays))
 
-    for item in answer.get("corrections") or []:
-        try:
-            spot_id = int(item["id"])
-            status = str(item["status"])
-        except (KeyError, TypeError, ValueError):
-            result.ignored += 1
-            continue
-        if not 1 <= spot_id <= len(merged) or spot_id in removed_ids:
-            result.ignored += 1
-            continue
-        spot = merged[spot_id - 1]
+    for spot in merged:
         if spot.conf >= TRUST_YOLO_ABOVE:
-            result.ignored += 1
             continue
-        if status == "not_a_space":
-            removed_ids.add(spot_id)
-            result.removed += 1
-        elif status in STATUS_TO_CLASS and STATUS_TO_CLASS[status] != spot.cls:
-            spot.cls = STATUS_TO_CLASS[status]
-            spot.source = "gemini_fixed"
+        vehicle_center_inside = any(point_in_polygon(center(v), spot.polygon) for v in vehicles)
+        if spot.cls == FREE and vehicle_center_inside:
+            spot.cls, spot.source = OCCUPIED, "gemini_fixed"
             result.corrected += 1
-        else:
-            result.ignored += 1
-
-    kept = [spot for i, spot in enumerate(merged, start=1) if i not in removed_ids]
-
-    for item in answer.get("missed") or []:
-        box = parse_box(item, width, height)
-        status = item.get("status") if isinstance(item, dict) else None
-        if box is None or status not in STATUS_TO_CLASS:
-            result.ignored += 1
             continue
-        if any(overlaps(box, other.box) for other in kept):
-            result.ignored += 1
-            continue
-        x1, y1, x2, y2 = box
-        kept.append(Spot(STATUS_TO_CLASS[status], [(x1, y1), (x2, y1), (x2, y2), (x1, y2)],
-                         conf=0.0, source="gemini_added"))
-        result.added += 1
 
-    result.spots = kept
+        # Freeing a space needs stronger evidence: an empty bay there and no
+        # vehicle touching it at all (perspective can shift a car's box).
+        vehicle_nearby = vehicle_center_inside or any(overlap(v, spot.box) > 0.5 for v in vehicles)
+        bay_inside = any(point_in_polygon(center(b), spot.polygon) for b in bays)
+        if spot.cls == OCCUPIED and bay_inside and not vehicle_nearby:
+            spot.cls, spot.source = FREE, "gemini_fixed"
+            result.corrected += 1
+
+    for cls, boxes in ((OCCUPIED, vehicles), (FREE, bays)):
+        for box in boxes:
+            if any(matches(box, spot) for spot in merged):
+                continue
+            x1, y1, x2, y2 = box
+            merged.append(Spot(cls, [(x1, y1), (x2, y1), (x2, y2), (x1, y2)],
+                               conf=0.0, source="gemini_added"))
+            result.added += 1
+
     return result
 
 
-def parse_box(item, width: int, height: int):
-    try:
-        ymin, xmin, ymax, xmax = (float(v) for v in item["box_2d"])
-    except (KeyError, TypeError, ValueError):
-        return None
-    if not (0 <= ymin < ymax <= 1000 and 0 <= xmin < xmax <= 1000):
-        return None
-    # A single parking space never covers a quarter of the photo.
-    if (ymax - ymin) * (xmax - xmin) > 250_000:
-        return None
-    return (xmin / 1000 * width, ymin / 1000 * height, xmax / 1000 * width, ymax / 1000 * height)
+def parse_boxes(items, width: int, height: int) -> list[tuple[float, float, float, float]]:
+    boxes = []
+    for item in items if isinstance(items, list) else []:
+        try:
+            ymin, xmin, ymax, xmax = (float(v) for v in item["box_2d"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (0 <= ymin < ymax <= 1000 and 0 <= xmin < xmax <= 1000):
+            continue
+        if (ymax - ymin) * (xmax - xmin) > MAX_BOX_SHARE * 1_000_000:
+            continue
+        box = (xmin / 1000 * width, ymin / 1000 * height, xmax / 1000 * width, ymax / 1000 * height)
+        # Gemini sometimes repeats a box; keep one.
+        if any(overlap(box, other) > 0.7 for other in boxes):
+            continue
+        boxes.append(box)
+    return boxes
 
 
-def overlaps(a, b) -> bool:
+def matches(box, spot: Spot) -> bool:
+    return point_in_polygon(center(box), spot.polygon) or overlap(box, spot.box) > MATCH_OVERLAP
+
+
+def center(box) -> tuple[float, float]:
+    return ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
+
+
+def contains_center(outer, inner) -> bool:
+    cx, cy = center(inner)
+    return outer[0] <= cx <= outer[2] and outer[1] <= cy <= outer[3]
+
+
+def point_in_polygon(point, polygon) -> bool:
+    x, y = point
+    inside = False
+    j = len(polygon) - 1
+    for i in range(len(polygon)):
+        xi, yi = polygon[i]
+        xj, yj = polygon[j]
+        if (yi > y) != (yj > y) and x < (xj - xi) * (y - yi) / (yj - yi) + xi:
+            inside = not inside
+        j = i
+    return inside
+
+
+def overlap(a, b) -> float:
+    """Intersection area divided by the smaller box's area."""
     ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
     iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
     inter = ix * iy
     if inter == 0:
-        return False
+        return 0.0
     area_a = (a[2] - a[0]) * (a[3] - a[1])
     area_b = (b[2] - b[0]) * (b[3] - b[1])
-    return inter / min(area_a, area_b) > 0.4
+    return inter / min(area_a, area_b)

@@ -104,8 +104,9 @@ def analyze_photo():
             gemini.update(
                 used=True,
                 corrected=verified.corrected,
-                removed=verified.removed,
                 added=verified.added,
+                vehicles_seen=verified.vehicles_seen,
+                empty_bays_seen=verified.empty_bays_seen,
             )
 
     final_counts = count(spots)

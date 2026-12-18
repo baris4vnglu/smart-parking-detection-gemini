@@ -200,8 +200,8 @@ function showGeminiSummary(payload) {
   } else if (gemini.used) {
     geminiSummary.textContent =
       `YOLO alone: ${yolo.free} free, ${yolo.occupied} occupied. ` +
-      `Gemini fixed ${gemini.corrected} label(s), removed ${gemini.removed} false detection(s) ` +
-      `and added ${gemini.added} missed space(s).`;
+      `Gemini saw ${gemini.vehicles_seen} parked vehicle(s) and ${gemini.empty_bays_seen} empty bay(s); ` +
+      `it fixed ${gemini.corrected} label(s) and added ${gemini.added} missed space(s).`;
     geminiSummary.hidden = false;
   } else {
     geminiSummary.hidden = true;

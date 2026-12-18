@@ -64,28 +64,30 @@ def test_gemini_merges_answer(client, parking_jpeg, monkeypatch):
     def fake_post(url, headers, json, timeout):
         calls.append((url, headers, json))
         return gemini_reply({
-            "corrections": [{"id": 1, "status": "free"}, {"id": 99999, "status": "free"}],
-            "missed": [
-                {"box_2d": [0, 0, 40, 40], "status": "occupied"},      # empty corner -> added
-                {"box_2d": [0, 0, 900, 900], "status": "free"},        # far too large -> ignored
+            "vehicles": [
+                {"box_2d": [0, 0, 40, 40]},      # empty top-left corner -> added as occupied
+                {"box_2d": [0, 0, 900, 900]},    # far too large -> ignored
             ],
+            "empty_bays": [{"box_2d": [0, 960, 40, 1000]}],  # empty top-right corner -> added as free
         })
 
-    monkeypatch.setattr(gemini_verifier, "TRUST_YOLO_ABOVE", 1.01)
     monkeypatch.setattr(gemini_verifier.requests, "post", fake_post)
     response = post(client, parking_jpeg, use_gemini="1", gemini_api_key="test-key-123")
     body = response.get_json()
 
     assert response.status_code == 200
-    assert body["gemini"]["used"] is True
-    assert body["gemini"]["added"] == 1
-    assert body["total"] == body["yolo"]["total"] + 1
+    gemini = body["gemini"]
+    assert gemini["used"] is True
+    assert gemini["vehicles_seen"] == 1 and gemini["empty_bays_seen"] == 1
+    assert gemini["added"] == 2
+    assert body["occupied"] == body["yolo"]["occupied"] + 1
+    assert body["free"] == body["yolo"]["free"] + 1
 
     url, headers, payload = calls[0]
     assert "gemini-3.5-flash-lite:generateContent" in url
     assert headers["x-goog-api-key"] == "test-key-123"
     parts = payload["contents"][0]["parts"]
-    assert sum("inline_data" in p for p in parts) == 2
+    assert sum("inline_data" in p for p in parts) == 1
     assert "test-key-123" not in json.dumps(body)
 
 
@@ -134,29 +136,57 @@ def square(x, y, s=10):
     return [(x, y), (x + s, y), (x + s, y + s), (x, y + s)]
 
 
+def box(x, y, s=10, size=1000):
+    """A box_2d (0-1000) for a square at pixel (x, y) on a size x size photo."""
+    k = 1000 / size
+    return {"box_2d": [round(y * k), round(x * k), round((y + s) * k), round((x + s) * k)]}
+
+
+def test_empty_bays_are_not_flipped_without_a_vehicle():
+    # The case from the user's screenshot: YOLO correctly said "free" and
+    # Gemini must not turn empty bays into "occupied" without seeing a car.
+    spots = [Spot(0, square(100, 100), conf=0.5), Spot(0, square(200, 100), conf=0.5)]
+    answer = {"vehicles": [box(400, 400)], "empty_bays": [box(100, 100), box(200, 100)]}
+    result = merge_answer(spots, answer, (1000, 1000))
+    assert [s.cls for s in result.spots[:2]] == [0, 0]
+    assert result.corrected == 0
+    assert result.added == 1  # the vehicle elsewhere
+
+
 def test_merge_rules():
     spots = [
-        Spot(1, square(0, 0), conf=0.95),   # trusted: Gemini may not change it
-        Spot(1, square(50, 0), conf=0.40),  # low confidence: may be fixed
-        Spot(0, square(100, 0), conf=0.30), # may be removed
+        Spot(0, square(0, 0), conf=0.95),     # trusted: never changed
+        Spot(0, square(100, 0), conf=0.40),   # free, vehicle inside -> occupied
+        Spot(1, square(200, 0), conf=0.40),   # occupied, empty bay, no vehicle -> free
+        Spot(1, square(300, 0), conf=0.40),   # occupied, empty bay but vehicle overlaps -> stays
     ]
     answer = {
-        "corrections": [
-            {"id": 1, "status": "free"},
-            {"id": 2, "status": "free"},
-            {"id": 3, "status": "not_a_space"},
-            {"id": "x", "status": "free"},
+        "vehicles": [
+            box(0, 0),          # inside trusted spot -> ignored
+            box(101, 1, 8),     # inside spot 2
+            box(302, 0, 20),    # big box: covers most of spot 4, centre outside it
+            box(600, 600),      # matches nothing -> added
+            box(601, 601),      # duplicate of the previous -> dropped
+            {"box_2d": [10, 10]},                  # malformed
+            {"box_2d": [700, 700, 600, 800]},      # invalid order
         ],
-        "missed": [
-            {"box_2d": [0, 0, 50, 50], "status": "free"},        # overlaps spot 1 -> ignored
-            {"box_2d": [500, 500, 550, 550], "status": "occupied"},
-            {"box_2d": [600, 600, 500, 700], "status": "free"},  # invalid box
-            {"box_2d": [10, 10], "status": "free"},              # malformed
+        "empty_bays": [
+            box(200, 0),        # inside spot 3
+            box(300, 0),        # inside spot 4
+            box(800, 800),      # matches nothing -> added as free
+            box(600, 600, 12),  # a vehicle sits in it -> not an empty bay
         ],
     }
-    result = merge_answer(spots, answer, (200, 200))
-    assert [s.cls for s in result.spots[:2]] == [1, 0]
-    assert result.spots[1].source == "gemini_fixed"
-    assert result.corrected == 1 and result.removed == 1 and result.added == 1
-    assert result.spots[-1].source == "gemini_added"
-    assert spots[1].cls == 1  # input list is not modified
+    result = merge_answer(spots, answer, (1000, 1000))
+    assert [s.cls for s in result.spots[:4]] == [0, 1, 0, 1]
+    assert [s.source for s in result.spots[:4]] == ["yolo", "gemini_fixed", "gemini_fixed", "yolo"]
+    assert result.corrected == 2
+    added = result.spots[4:]
+    assert [(s.cls, s.source) for s in added] == [(1, "gemini_added"), (0, "gemini_added")]
+    assert result.vehicles_seen == 4 and result.empty_bays_seen == 3
+    assert spots[1].cls == 0  # input list is not modified
+
+
+def test_gemini_bad_shapes_are_ignored():
+    result = merge_answer([], {"vehicles": "oops", "empty_bays": None}, (100, 100))
+    assert result.spots == [] and result.added == 0
