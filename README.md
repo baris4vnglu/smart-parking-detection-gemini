@@ -5,8 +5,9 @@ spaces in a photo. The project uses a custom-trained YOLO11n segmentation model
 and provides a simple Flask web interface for uploading or taking a photo,
 running the analysis, viewing the detected masks, and downloading the result.
 
-The application runs locally on the computer. It does not use Streamlit, send
-photos to an external API, download another model, or start a training job.
+The application runs locally on the computer. It does not use Streamlit,
+download another model, or start a training job. Photos stay on the computer
+unless the optional Gemini verification step is turned on (see below).
 
 ## What the project does
 
@@ -46,6 +47,58 @@ estimated from fixed values or entered manually.
 - Model loaded once when the Flask process starts
 - Model path resolved relative to `app.py`, independent of the terminal's
   current directory
+
+## Gemini verification (optional)
+
+YOLO is the main detector. Gemini (`gemini-3.5-flash-lite` by default) can be
+turned on as a second step that checks YOLO's result:
+
+1. YOLO scans the photo and finds parking spaces.
+2. The original photo and a copy with YOLO's numbered outlines are sent to
+   Gemini together with the list of detections.
+3. Gemini returns only what it thinks is wrong:
+   - a detection with the wrong free/occupied label,
+   - a detection that is not a parking space,
+   - parking spaces YOLO missed, as boxes.
+4. The app merges this answer into YOLO's result:
+   - YOLO detections with confidence of 0.85 or more are never changed
+     (`GEMINI_TRUST_YOLO_ABOVE`).
+   - Added boxes that overlap an existing detection, or that are too large to
+     be a single space, are ignored.
+5. The result image marks Gemini's changes: **yellow outline** = label fixed by
+   Gemini, **blue outline** = missed space added by Gemini. The page also shows
+   YOLO's own counts next to the final counts.
+
+If the Gemini request fails (no key, wrong key, quota, network), the YOLO
+result is still shown with the reason.
+
+### Entering the API key
+
+Get a key from Google AI Studio, then either:
+
+- turn on **Verify with Gemini** on the page and paste the key into the
+  **Gemini API key** field. Tick **Remember the key on this browser** to keep it
+  in the browser's local storage; untick it to delete it; or
+- set it on the computer before starting the app, so the field can stay empty:
+
+  ```powershell
+  $env:GEMINI_API_KEY = "your-key"
+  .\.venv\Scripts\python.exe app.py
+  ```
+
+The key is sent only to this local Flask app, which uses it to call Google. It
+is not saved on the server or written to logs. Never commit the key to Git.
+
+Optional settings (environment variables):
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `GEMINI_API_KEY` | none | Key used when the page field is empty |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Gemini model ID |
+| `GEMINI_TRUST_YOLO_ABOVE` | `0.85` | YOLO confidence above which Gemini may not change a detection |
+
+**Privacy:** with Gemini turned on, the photo is sent to Google's Gemini API.
+Leave it off for photos that must not leave the computer.
 
 ## Model and inference settings
 
@@ -103,6 +156,11 @@ excluded by `.gitignore`.
 
 - `app.py`: Flask entry point, model loading, upload validation, inference,
   mask drawing, counters, error responses, and local server configuration.
+- `gemini_verifier.py`: optional Gemini step: builds the request, calls the
+  Gemini API, and merges Gemini's corrections and missed spaces into the YOLO
+  result.
+- `tests/test_app.py`: automated tests (Gemini is replaced by a fake answer,
+  so no key is needed).
 - `templates/index.html`: single-page interface structure.
 - `static/style.css`: responsive page styling.
 - `static/app.js`: upload preview, camera access, photo capture, API request,
@@ -228,13 +286,17 @@ The backend validates both the filename extension and the real image format.
 
 - Accepted formats: JPG/JPEG, PNG, and WebP
 - Maximum request size: 20 MB
+- Maximum resolution: 40 megapixels
+- Phone photos stored sideways (EXIF rotation) are turned upright before
+  analysis
 - Empty uploads are rejected
 - Unsupported extensions are rejected
 - Files disguised with a different extension are rejected
 - Corrupt or unreadable images are rejected
 
 Uploaded images are processed in memory. The Flask application does not save
-the original upload to an `uploads/` folder or send it to another service.
+the original upload to an `uploads/` folder. It sends the photo to another
+service only when Gemini verification is turned on.
 
 ## HTTP endpoints
 
@@ -242,24 +304,43 @@ the original upload to an `uploads/` folder or send it to another service.
 
 Returns the web interface.
 
+### `GET /api/config`
+
+Returns the Gemini model name and whether a server-side key is set.
+
 ### `POST /api/analyze`
 
-Accepts a multipart form upload named `photo`.
+Accepts a multipart form upload named `photo`. Optional form fields:
+`use_gemini=1` and `gemini_api_key`.
 
 Successful response:
 
 ```json
 {
-  "free": 5,
+  "free": 6,
   "occupied": 5,
-  "total": 10,
+  "total": 11,
+  "yolo": { "free": 5, "occupied": 5, "total": 10 },
+  "gemini": { "used": true, "model": "gemini-3.5-flash-lite", "corrected": 1, "removed": 0, "added": 1 },
   "image": "data:image/png;base64,..."
 }
 ```
 
+If Gemini was requested but failed, `gemini.used` is `false` and
+`gemini.error` explains why; the counts are YOLO's.
+
 The `image` field contains the rendered result as a PNG data URL. Validation or
 inference errors return JSON with an `error` message and an appropriate HTTP
 status code.
+
+## Running the tests
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pytest tests
+```
+
+The tests do not call Google; the Gemini answer is simulated.
 
 ## Privacy and Git safety
 
@@ -336,6 +417,10 @@ initialized.
 - The application uses the Flask development server and is intended for local
   project demonstrations, not public production hosting.
 - The model recognizes the two classes used during training: free and occupied.
+- The YOLO model was trained only on three fixed PKLot cameras. On other
+  parking lots and camera angles it can miss most spaces; Gemini verification
+  helps there, but Gemini's added spaces are boxes, not exact masks, and its
+  answers can vary between runs.
 
 ## Technology stack
 
