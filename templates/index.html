@@ -27,7 +27,7 @@
             <p class="intro">Add a clear parking lot photo to detect free and occupied spaces.</p>
           </div>
 
-          <div class="photo-picker">
+          <div id="photo-picker" class="photo-picker">
             <div class="picker-icon" aria-hidden="true">
               <svg viewBox="0 0 24 24" role="img"><path d="M4 5.5h3l1.4-2h7.2l1.4 2h3A2 2 0 0 1 22 7.5v11a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-11a2 2 0 0 1 2-2Zm8 3a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9Zm0 2a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5Z"/></svg>
             </div>
@@ -40,6 +40,27 @@
             </div>
             <small>JPG, PNG or WebP · Maximum 20 MB</small>
           </div>
+
+          <section class="gemini-panel" aria-labelledby="gemini-heading">
+            <div class="gemini-header">
+              <label class="toggle">
+                <input id="gemini-enabled" type="checkbox">
+                <span id="gemini-heading">Verify with Gemini</span>
+              </label>
+              <span id="gemini-model" class="gemini-model">gemini-3.5-flash-lite</span>
+            </div>
+            <p class="gemini-help">After YOLO scans the photo, Gemini checks the result, fixes wrong free/occupied labels and adds spaces YOLO missed. Paste your API key below to turn it on.</p>
+            <div id="gemini-settings" class="gemini-settings">
+              <label for="gemini-key">Gemini API key</label>
+              <div class="key-row">
+                <input id="gemini-key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your Gemini API key">
+                <button id="gemini-key-toggle" class="button secondary small" type="button">Show</button>
+              </div>
+              <label class="remember"><input id="gemini-remember" type="checkbox"> Remember the key on this browser</label>
+              <p id="gemini-server-key" class="gemini-note" hidden>A key is already set on the server (GEMINI_API_KEY). You can leave this field empty.</p>
+              <p class="gemini-note">The key is sent only to this local app, which uses it to call Google. With Gemini on, the photo is sent to Google's Gemini API.</p>
+            </div>
+          </section>
 
           <p id="camera-message" class="message" hidden></p>
 
@@ -80,8 +101,10 @@
             <h3>Detection colors</h3>
             <div><span class="legend-color free"></span> Free space</div>
             <div><span class="legend-color occupied"></span> Occupied space</div>
+            <div><span class="legend-color fixed"></span> Label fixed by Gemini</div>
+            <div><span class="legend-color added"></span> Missed space added by Gemini</div>
           </div>
-          <div class="model-note"><strong>YOLO11n-seg</strong><span>Runs locally on this computer</span></div>
+          <div class="model-note"><strong>YOLO11n-seg + Gemini</strong><span>YOLO runs locally; Gemini verification is optional</span></div>
         </aside>
       </div>
 
@@ -96,6 +119,7 @@
           <div><span id="occupied-count">0</span><small>Occupied spaces</small></div>
           <div><span id="total-count">0</span><small>Total detected</small></div>
         </div>
+        <p id="gemini-summary" class="gemini-summary" hidden></p>
         <div class="image-panel result-image-panel">
           <img id="result-image" alt="Analyzed parking lot with detected space masks">
           <a id="download-link" class="button secondary" download="parking-analysis.png">Download result</a>

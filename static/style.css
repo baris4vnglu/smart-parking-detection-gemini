@@ -241,4 +241,39 @@ footer { padding: 18px 0; border-top: 1px solid var(--border); color: var(--mute
   .counters { grid-template-columns: 1fr; }
   .button { width: 100%; }
   .panel-heading { align-items: flex-start; flex-direction: column; }
+  .key-row .button { width: auto; }
 }
+
+.photo-picker.dragging { border-color: var(--accent); background: var(--accent-light); }
+
+.gemini-panel {
+  margin-top: 20px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: #fafbfd;
+}
+.gemini-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.toggle { display: flex; align-items: center; gap: 9px; font-weight: 700; cursor: pointer; }
+.toggle input { width: 17px; height: 17px; accent-color: var(--accent); }
+.gemini-model { padding: 3px 8px; border-radius: 4px; background: var(--accent-light); color: var(--accent-dark); font-size: .76rem; font-weight: 600; }
+.gemini-help { margin: 8px 0 0; color: var(--muted); font-size: .88rem; }
+.gemini-settings { margin-top: 14px; }
+.gemini-settings > label { display: block; margin-bottom: 6px; font-size: .88rem; font-weight: 600; }
+.key-row { display: flex; gap: 8px; }
+.key-row input {
+  flex: 1;
+  min-width: 0;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font: inherit;
+}
+.key-row input:focus { outline: 2px solid var(--accent-light); border-color: var(--accent); }
+.button.small { padding: 7px 12px; font-size: .85rem; }
+.remember { display: flex; align-items: center; gap: 7px; margin-top: 10px; color: var(--muted); font-size: .85rem; }
+.gemini-note { margin: 8px 0 0; color: var(--muted); font-size: .8rem; }
+.gemini-summary { margin: 0 0 16px; padding: 10px 14px; border-left: 3px solid var(--accent); background: var(--accent-light); font-size: .9rem; }
+.gemini-summary.error { border-color: var(--error); background: #fdecea; color: var(--error); }
+.legend-color.fixed { background: transparent; border-color: #ffc400; }
+.legend-color.added { background: transparent; border-color: #2878ff; }
